@@ -114,9 +114,12 @@ class BatchResizerApp(TooltipMixin):
         self.selected_index = None
         self.preview_tk = None
         self._preview_after = None
+        self._sort_column = None
+        self._sort_reverse = False
 
         self._build_styles()
         self._build_ui()
+        self._bind_shortcuts()
 
     # ═══════════════════════════════════════════════════════════════════════
     #  STYLES — ttk theme configuration
@@ -218,6 +221,15 @@ class BatchResizerApp(TooltipMixin):
                  font=(FONT_BODY, 8, "bold"), padx=8, pady=3
                  ).pack(side="left", padx=8)
         
+        # Keyboard shortcuts button
+        help_btn = tk.Button(title_bar, text="⌨ Shortcuts", command=self._show_shortcuts,
+                             bg=CARD, fg=TEXT_SEC, relief="flat",
+                             font=(FONT_BODY, 9),
+                             activebackground=CARD_HOVER, activeforeground=TEXT,
+                             padx=10, pady=6, cursor="hand2")
+        help_btn.pack(side="right", padx=16)
+        self.add_tooltip(help_btn, "View keyboard shortcuts")
+        
         # ── Main 3-pane layout ─────────────────────────────────────────────
         body = tk.Frame(self.root, bg=BG)
         body.pack(fill="both", expand=True)
@@ -308,10 +320,10 @@ class BatchResizerApp(TooltipMixin):
         cols = ("name","w","h","custom")
         self.tree = ttk.Treeview(tree_container, columns=cols, show="headings",
                                   selectmode="extended", style="Treeview")
-        self.tree.heading("name", text="Filename")
-        self.tree.heading("w", text="W")
-        self.tree.heading("h", text="H")
-        self.tree.heading("custom", text="★")
+        self.tree.heading("name", text="Filename", command=lambda: self._sort_tree("name"))
+        self.tree.heading("w", text="W", command=lambda: self._sort_tree("w"))
+        self.tree.heading("h", text="H", command=lambda: self._sort_tree("h"))
+        self.tree.heading("custom", text="★", command=lambda: self._sort_tree("custom"))
         self.tree.column("name", width=150, minwidth=100)
         self.tree.column("w", width=40, minwidth=35, anchor="center")
         self.tree.column("h", width=40, minwidth=35, anchor="center")
@@ -328,6 +340,12 @@ class BatchResizerApp(TooltipMixin):
         
         self.tree.bind("<<TreeviewSelect>>", self._on_select)
         self.tree.bind("<Delete>", self._remove_selected)
+        self.tree.bind("<Double-Button-1>", lambda e: self._preview_selected())
+        
+        # Drag and drop hint
+        hint = tk.Label(parent, text="💡 Tip: Double-click to preview • Del to remove",
+                        bg=PANEL, fg=TEXT_SEC, font=(FONT_BODY, 8, "italic"))
+        hint.pack(padx=12, pady=(0,4))
 
         # Remove selected button
         rm = tk.Button(parent, text="Remove Selected", command=self._remove_selected,
@@ -393,6 +411,7 @@ class BatchResizerApp(TooltipMixin):
         tk.Label(wh_frame, text="Width", bg=CARD, fg=TEXT_SEC,
                  font=(FONT_BODY, 9), width=8, anchor="w").pack(side="left")
         self._g_width = tk.StringVar(value="1920")
+        self._g_width.trace_add("write", lambda *_: self._on_dimension_change("width"))
         self._g_width_entry = self._spinbox(wh_frame, self._g_width, 1, 99999)
         self._g_width_entry.pack(side="left", padx=6)
         tk.Label(wh_frame, text="px", bg=CARD, fg=TEXT_SEC,
@@ -402,6 +421,7 @@ class BatchResizerApp(TooltipMixin):
         tk.Label(wh_frame, text="Height", bg=CARD, fg=TEXT_SEC,
                  font=(FONT_BODY, 9), width=8, anchor="w").pack(side="left")
         self._g_height = tk.StringVar(value="1080")
+        self._g_height.trace_add("write", lambda *_: self._on_dimension_change("height"))
         self._g_height_entry = self._spinbox(wh_frame, self._g_height, 1, 99999)
         self._g_height_entry.pack(side="left", padx=6)
         tk.Label(wh_frame, text="px", bg=CARD, fg=TEXT_SEC,
@@ -428,6 +448,7 @@ class BatchResizerApp(TooltipMixin):
         tk.Label(rrow, text="Filter", bg=CARD, fg=TEXT_SEC,
                  font=(FONT_BODY, 9), width=8, anchor="w").pack(side="left")
         self._resample_var = tk.StringVar(value="Lanczos (Best)")
+        self._resample_var.trace_add("write", lambda *_: self._auto_preview())
         cb = ttk.Combobox(rrow, textvariable=self._resample_var,
                           values=list(RESAMPLE_MAP.keys()),
                           state="readonly", width=20)
@@ -436,6 +457,7 @@ class BatchResizerApp(TooltipMixin):
         
         # Sharpen toggle
         self._sharpen_var = tk.BooleanVar(value=False)
+        self._sharpen_var.trace_add("write", lambda *_: self._auto_preview())
         sh = tk.Checkbutton(rsamp, text="Apply sharpen after resize",
                             variable=self._sharpen_var,
                             bg=CARD, fg=TEXT, selectcolor=ACCENT,
@@ -445,6 +467,7 @@ class BatchResizerApp(TooltipMixin):
         
         # Sharpen amount slider
         self._sharpen_amt = tk.DoubleVar(value=1.0)
+        self._sharpen_amt.trace_add("write", lambda *_: self._auto_preview())
         srow = tk.Frame(rsamp, bg=CARD)
         srow.pack(fill="x", pady=4)
         tk.Label(srow, text="Amount", bg=CARD, fg=TEXT_SEC,
@@ -741,6 +764,165 @@ class BatchResizerApp(TooltipMixin):
         
         self.root.after(100, apply_gradients)
 
+    # ═══════════════════════════════════════════════════════════════════════
+    #  KEYBOARD SHORTCUTS & QOL FEATURES
+    # ═══════════════════════════════════════════════════════════════════════
+    def _bind_shortcuts(self):
+        """Bind keyboard shortcuts for common actions."""
+        self.root.bind("<Control-o>", lambda e: self.add_files())
+        self.root.bind("<Control-Shift-O>", lambda e: self.add_folder())
+        self.root.bind("<Control-w>", lambda e: self.clear_all())
+        self.root.bind("<Control-r>", lambda e: self._preview_selected())
+        self.root.bind("<Return>", lambda e: self._start_batch())
+        self.root.bind("<F5>", lambda e: self._refresh_preview())
+        self.root.bind("<Control-a>", lambda e: self._select_all())
+        self.root.bind("<Escape>", lambda e: self.tree.selection_remove(*self.tree.selection()))
+    
+    def _select_all(self):
+        """Select all items in the tree."""
+        for item in self.tree.get_children():
+            self.tree.selection_add(item)
+    
+    def _sort_tree(self, col):
+        """Sort tree by column."""
+        if self._sort_column == col:
+            self._sort_reverse = not self._sort_reverse
+        else:
+            self._sort_column = col
+            self._sort_reverse = False
+        
+        # Get data with indices
+        data = []
+        for i, entry in enumerate(self.images):
+            if col == "name":
+                val = entry.name.lower()
+            elif col == "w":
+                try:
+                    with Image.open(entry.path) as im:
+                        val = im.width
+                except:
+                    val = 0
+            elif col == "h":
+                try:
+                    with Image.open(entry.path) as im:
+                        val = im.height
+                except:
+                    val = 0
+            elif col == "custom":
+                val = 1 if entry.use_custom else 0
+            data.append((i, val))
+        
+        # Sort
+        data.sort(key=lambda x: x[1], reverse=self._sort_reverse)
+        
+        # Reorder images list
+        self.images = [self.images[i] for i, _ in data]
+        
+        # Refresh tree
+        self._refresh_tree()
+        
+        # Update heading to show sort direction
+        for c in ("name", "w", "h", "custom"):
+            text = {"name": "Filename", "w": "W", "h": "H", "custom": "★"}[c]
+            if c == col:
+                text += " ▼" if self._sort_reverse else " ▲"
+            self.tree.heading(c, text=text)
+    
+    def _on_dimension_change(self, changed):
+        """Handle aspect ratio lock when dimensions change."""
+        if not self._g_lock.get():
+            return
+        
+        if self.selected_index is None or self.selected_index >= len(self.images):
+            return
+        
+        entry = self.images[self.selected_index]
+        try:
+            with Image.open(entry.path) as im:
+                orig_w, orig_h = im.size
+                aspect = orig_w / orig_h
+                
+                if changed == "width":
+                    try:
+                        new_w = int(self._g_width.get())
+                        new_h = int(new_w / aspect)
+                        self._g_height.trace_remove("write", self._g_height.trace_info()[0][1])
+                        self._g_height.set(str(new_h))
+                        self._g_height.trace_add("write", lambda *_: self._on_dimension_change("height"))
+                    except:
+                        pass
+                elif changed == "height":
+                    try:
+                        new_h = int(self._g_height.get())
+                        new_w = int(new_h * aspect)
+                        self._g_width.trace_remove("write", self._g_width.trace_info()[0][1])
+                        self._g_width.set(str(new_w))
+                        self._g_width.trace_add("write", lambda *_: self._on_dimension_change("width"))
+                    except:
+                        pass
+        except:
+            pass
+    
+    def _auto_preview(self):
+        """Auto-refresh preview when settings change."""
+        if self.selected_index is not None:
+            # Debounce preview updates
+            if self._preview_after:
+                self.root.after_cancel(self._preview_after)
+            self._preview_after = self.root.after(300, self._refresh_preview)
+    
+    def _show_shortcuts(self):
+        """Display keyboard shortcuts dialog."""
+        dlg = tk.Toplevel(self.root)
+        dlg.title("Keyboard Shortcuts")
+        dlg.configure(bg=PANEL)
+        dlg.geometry("420x480")
+        dlg.resizable(False, False)
+        dlg.grab_set()
+        
+        # Header
+        tk.Label(dlg, text="⌨ Keyboard Shortcuts", bg=PANEL, fg=TEXT,
+                 font=(FONT_DISPLAY, 14, "bold")).pack(pady=(20,10), padx=24, anchor="w")
+        
+        # Separator
+        tk.Frame(dlg, bg=BORDER, height=1).pack(fill="x", padx=24, pady=10)
+        
+        # Shortcuts list
+        shortcuts = [
+            ("Ctrl+O", "Add files"),
+            ("Ctrl+Shift+O", "Add folder"),
+            ("Ctrl+W", "Clear all files"),
+            ("Ctrl+R", "Preview selected"),
+            ("F5", "Refresh preview"),
+            ("Ctrl+A", "Select all"),
+            ("Delete", "Remove selected"),
+            ("Double-click", "Preview image"),
+            ("Enter", "Start batch processing"),
+            ("Escape", "Clear selection"),
+        ]
+        
+        list_frame = tk.Frame(dlg, bg=PANEL)
+        list_frame.pack(fill="both", expand=True, padx=24, pady=10)
+        
+        for key, desc in shortcuts:
+            row = tk.Frame(list_frame, bg=PANEL)
+            row.pack(fill="x", pady=4)
+            
+            tk.Label(row, text=key, bg=CARD, fg=ACCENT,
+                     font=(FONT_MONO, 9, "bold"),
+                     padx=10, pady=4).pack(side="left")
+            
+            tk.Label(row, text=desc, bg=PANEL, fg=TEXT,
+                     font=(FONT_BODY, 10)).pack(side="left", padx=12)
+        
+        # Close button
+        tk.Frame(dlg, bg=BORDER, height=1).pack(fill="x", padx=24, pady=10)
+        tk.Button(dlg, text="Close", command=dlg.destroy,
+                  bg=ACCENT, fg="#fff", relief="flat",
+                  font=(FONT_BODY, 10, "bold"),
+                  activebackground=ACCENT_DIM, activeforeground="#fff",
+                  padx=20, pady=8, cursor="hand2").pack(pady=(0,20))
+    
     # ── Event handlers ────────────────────────────────────────────────────────
     def _on_mode_change(self):
         mode = self._global_mode.get()
@@ -1012,10 +1194,20 @@ class BatchResizerApp(TooltipMixin):
         qual    = self._quality_var.get()
         naming  = self._naming_mode.get()
         nval    = self._naming_val.get()
+        
+        import time
+        start_time = time.time()
 
         for i, entry in enumerate(self.images):
             pct = (i / total) * 100
-            self._set_status(f"Processing {i+1}/{total}: {entry.name}")
+            elapsed = time.time() - start_time
+            if i > 0:
+                eta = (elapsed / i) * (total - i)
+                eta_str = f" • ETA {int(eta)}s"
+            else:
+                eta_str = ""
+            
+            self._set_status(f"Processing {i+1}/{total}: {entry.name}{eta_str}")
             self._prog_var.set(pct)
 
             try:
@@ -1075,9 +1267,10 @@ class BatchResizerApp(TooltipMixin):
                 errors.append(f"{entry.name}: {e}")
 
         self._prog_var.set(100)
-        msg = f"✓ Done! {done}/{total} images processed."
+        elapsed_total = time.time() - start_time
+        msg = f"✓ Done! {done}/{total} images processed in {int(elapsed_total)}s"
         if errors:
-            msg += f"  {len(errors)} error(s)."
+            msg += f" • {len(errors)} error(s)"
         self._set_status(msg)
         self._log_var.set(msg + ("\n" + "\n".join(errors[:5]) if errors else ""))
         if errors:
