@@ -1,6 +1,7 @@
 import tkinter as tk
 from tkinter import ttk, filedialog, messagebox, colorchooser
 import tkinter.font as tkfont
+from tkinterdnd2 import DND_FILES, TkinterDnD  # type: ignore[reportMissingImports]
 from PIL import Image, ImageTk, ImageFilter
 import os
 import shutil
@@ -8,6 +9,8 @@ import threading
 import json
 from pathlib import Path
 import re
+from watchdog.observers import Observer  # type: ignore[reportMissingImports]
+from watchdog.events import FileSystemEventHandler  # type: ignore[reportMissingImports]
 
 
 # ═══════════════════════════════════════════════════════════════════════════
@@ -116,10 +119,13 @@ class BatchResizerApp(TooltipMixin):
         self._preview_after = None
         self._sort_column = None
         self._sort_reverse = False
+        self._watched_folders = set()
+        self._folder_observer = None
 
         self._build_styles()
         self._build_ui()
         self._bind_shortcuts()
+        self._setup_drag_drop()
 
     # ═══════════════════════════════════════════════════════════════════════
     #  STYLES — ttk theme configuration
@@ -341,9 +347,21 @@ class BatchResizerApp(TooltipMixin):
         self.tree.bind("<<TreeviewSelect>>", self._on_select)
         self.tree.bind("<Delete>", self._remove_selected)
         self.tree.bind("<Double-Button-1>", lambda e: self._preview_selected())
+        self.tree.bind("<Button-3>", self._show_context_menu)  # Right-click
+        
+        # Create context menu
+        self._context_menu = tk.Menu(self.tree, tearoff=0, bg=CARD, fg=TEXT,
+                                      activebackground=ACCENT, activeforeground="#fff")
+        self._context_menu.add_command(label="Preview", command=self._preview_selected)
+        self._context_menu.add_command(label="Remove", command=self._remove_selected)
+        self._context_menu.add_separator()
+        self._context_menu.add_command(label="Select All", command=self._select_all_handler)
+        self._context_menu.add_command(label="Invert Selection", command=self._invert_selection)
+        self._context_menu.add_separator()
+        self._context_menu.add_command(label="Open in Explorer", command=self._open_in_explorer)
         
         # Drag and drop hint
-        hint = tk.Label(parent, text="💡 Tip: Double-click to preview • Del to remove",
+        hint = tk.Label(parent, text="💡 Drag & drop files/folders • Double-click to preview • Right-click for options",
                         bg=PANEL, fg=TEXT_SEC, font=(FONT_BODY, 8, "italic"))
         hint.pack(padx=12, pady=(0,4))
 
@@ -410,7 +428,7 @@ class BatchResizerApp(TooltipMixin):
         # Width
         tk.Label(wh_frame, text="Width", bg=CARD, fg=TEXT_SEC,
                  font=(FONT_BODY, 9), width=8, anchor="w").pack(side="left")
-        self._g_width = tk.StringVar(value="1920")
+        self._g_width = tk.StringVar(value="")
         self._g_width.trace_add("write", lambda *_: self._on_dimension_change("width"))
         self._g_width_entry = self._spinbox(wh_frame, self._g_width, 1, 99999)
         self._g_width_entry.pack(side="left", padx=6)
@@ -420,7 +438,7 @@ class BatchResizerApp(TooltipMixin):
         # Height
         tk.Label(wh_frame, text="Height", bg=CARD, fg=TEXT_SEC,
                  font=(FONT_BODY, 9), width=8, anchor="w").pack(side="left")
-        self._g_height = tk.StringVar(value="1080")
+        self._g_height = tk.StringVar(value="")
         self._g_height.trace_add("write", lambda *_: self._on_dimension_change("height"))
         self._g_height_entry = self._spinbox(wh_frame, self._g_height, 1, 99999)
         self._g_height_entry.pack(side="left", padx=6)
@@ -770,21 +788,107 @@ class BatchResizerApp(TooltipMixin):
     def _bind_shortcuts(self):
         """Bind keyboard shortcuts for common actions."""
         self.root.bind("<Control-o>", lambda e: self.add_files())
-        self.root.bind("<Control-Shift-O>", lambda e: self.add_folder())
+        self.root.bind("<Control-O>", lambda e: self.add_folder())
         self.root.bind("<Control-w>", lambda e: self.clear_all())
         self.root.bind("<Control-r>", lambda e: self._preview_selected())
         self.root.bind("<Return>", lambda e: self._start_batch())
         self.root.bind("<F5>", lambda e: self._refresh_preview())
-        self.root.bind("<Control-a>", lambda e: self._select_all())
+        self.root.bind("<Control-a>", self._select_all_handler)
         self.root.bind("<Escape>", lambda e: self.tree.selection_remove(*self.tree.selection()))
     
-    def _select_all(self):
-        """Select all items in the tree."""
+    def _select_all_handler(self, event=None):
+        """Select all items in the tree - proper event handler."""
+        self.tree.focus_set()
         for item in self.tree.get_children():
             self.tree.selection_add(item)
+        return "break"  # Prevent default behavior
+    
+    def _setup_drag_drop(self):
+        """Setup drag and drop for files and folders."""
+        try:
+            # Enable drag and drop on tree
+            self.tree.drop_target_register(DND_FILES)
+            self.tree.dnd_bind('<<Drop>>', self._on_drop)
+            
+            # Also enable on main window
+            self.root.drop_target_register(DND_FILES)
+            self.root.dnd_bind('<<Drop>>', self._on_drop)
+        except Exception as e:
+            print(f"Drag-and-drop not available: {e}")
+    
+    def _on_drop(self, event):
+        """Handle dropped files/folders."""
+        files = self.root.tk.splitlist(event.data)
+        for item in files:
+            item = item.strip('{}')  # Remove braces if present
+            if os.path.isfile(item):
+                # Check if it's an image
+                if any(item.lower().endswith(ext) for ext in ['.jpg', '.jpeg', '.png', '.webp', '.bmp', '.tiff', '.gif', '.tga']):
+                    self._add_image(item)
+            elif os.path.isdir(item):
+                # Add all images from folder
+                self._add_folder_images(item, recurse=True)
+        self._refresh_tree()
+        return event.action
+    
+    def _add_folder_images(self, folder, recurse=True):
+        """Add all images from a folder."""
+        exts = ['.jpg', '.jpeg', '.png', '.webp', '.bmp', '.tiff', '.gif', '.tga']
+        found = []
+        if recurse:
+            for root, dirs, files in os.walk(folder):
+                for f in files:
+                    if any(f.lower().endswith(e) for e in exts):
+                        found.append(os.path.join(root, f))
+        else:
+            for f in os.listdir(folder):
+                fp = os.path.join(folder, f)
+                if os.path.isfile(fp) and any(f.lower().endswith(e) for e in exts):
+                    found.append(fp)
+        
+        for p in found:
+            self._add_image(p)
+        
+        # Start watching this folder
+        self._watch_folder(folder)
+        return len(found)
+    
+    def _watch_folder(self, folder):
+        """Start watching a folder for changes."""
+        if folder in self._watched_folders:
+            return
+        
+        self._watched_folders.add(folder)
+        
+        # Create observer if not exists
+        if self._folder_observer is None:
+            self._folder_observer = Observer()
+            self._folder_observer.start()
+        
+        # Create event handler
+        handler = FolderWatchHandler(self)
+        self._folder_observer.schedule(handler, folder, recursive=True)
+        
+        self._set_status(f"👁 Watching folder: {folder}")
+    
+    def _on_folder_change(self, path, event_type):
+        """Handle folder change events."""
+        if event_type in ('created', 'modified'):
+            if any(path.lower().endswith(ext) for ext in ['.jpg', '.jpeg', '.png', '.webp', '.bmp', '.tiff', '.gif', '.tga']):
+                # Add new image
+                self.root.after(100, lambda: self._add_image(path))
+                self.root.after(200, self._refresh_tree)
+        elif event_type == 'deleted':
+            # Remove deleted image
+            self.root.after(100, lambda: self._remove_image_by_path(path))
+            self.root.after(200, self._refresh_tree)
+    
+    def _remove_image_by_path(self, path):
+        """Remove an image by its path."""
+        self.images = [img for img in self.images if img.path != path]
     
     def _sort_tree(self, col):
-        """Sort tree by column."""
+        """Sort tree by column with improved sorting."""
         if self._sort_column == col:
             self._sort_reverse = not self._sort_reverse
         else:
@@ -810,6 +914,20 @@ class BatchResizerApp(TooltipMixin):
                     val = 0
             elif col == "custom":
                 val = 1 if entry.use_custom else 0
+            elif col == "size":
+                try:
+                    val = os.path.getsize(entry.path)
+                except:
+                    val = 0
+            elif col == "type":
+                val = Path(entry.path).suffix.lower()
+            elif col == "date":
+                try:
+                    val = os.path.getmtime(entry.path)
+                except:
+                    val = 0
+            else:
+                val = entry.name.lower()
             data.append((i, val))
         
         # Sort
@@ -876,7 +994,7 @@ class BatchResizerApp(TooltipMixin):
         dlg = tk.Toplevel(self.root)
         dlg.title("Keyboard Shortcuts")
         dlg.configure(bg=PANEL)
-        dlg.geometry("420x480")
+        dlg.geometry("420x520")
         dlg.resizable(False, False)
         dlg.grab_set()
         
@@ -897,6 +1015,8 @@ class BatchResizerApp(TooltipMixin):
             ("Ctrl+A", "Select all"),
             ("Delete", "Remove selected"),
             ("Double-click", "Preview image"),
+            ("Right-click", "Context menu"),
+            ("Drag & Drop", "Add files/folders"),
             ("Enter", "Start batch processing"),
             ("Escape", "Clear selection"),
         ]
@@ -922,6 +1042,39 @@ class BatchResizerApp(TooltipMixin):
                   font=(FONT_BODY, 10, "bold"),
                   activebackground=ACCENT_DIM, activeforeground="#fff",
                   padx=20, pady=8, cursor="hand2").pack(pady=(0,20))
+    
+    def _show_context_menu(self, event):
+        """Show context menu on right-click."""
+        # Select item under cursor
+        item = self.tree.identify_row(event.y)
+        if item:
+            self.tree.selection_set(item)
+            self._context_menu.post(event.x_root, event.y_root)
+    
+    def _invert_selection(self):
+        """Invert current selection."""
+        all_items = set(self.tree.get_children())
+        selected = set(self.tree.selection())
+        to_select = all_items - selected
+        
+        self.tree.selection_remove(*selected)
+        for item in to_select:
+            self.tree.selection_add(item)
+    
+    def _open_in_explorer(self):
+        """Open selected file in file explorer."""
+        if self.selected_index is not None and self.selected_index < len(self.images):
+            entry = self.images[self.selected_index]
+            folder = os.path.dirname(entry.path)
+            
+            # Platform-specific open
+            import platform
+            if platform.system() == "Windows":
+                os.startfile(folder)
+            elif platform.system() == "Darwin":  # macOS
+                os.system(f'open "{folder}"')
+            else:  # Linux
+                os.system(f'xdg-open "{folder}"')
     
     # ── Event handlers ────────────────────────────────────────────────────────
     def _on_mode_change(self):
@@ -1023,7 +1176,7 @@ class BatchResizerApp(TooltipMixin):
         dlg = _FolderDialog(self.root, d)
         self.root.wait_window(dlg.win)
         if dlg.result is None: return
-        paths, recurse, exts = dlg.result
+        paths, recurse, exts, watch = dlg.result
         exts = [e.lower() for e in exts]
         found = []
         if recurse:
@@ -1039,7 +1192,12 @@ class BatchResizerApp(TooltipMixin):
         for p in found:
             self._add_image(p)
         self._refresh_tree()
-        self._set_status(f"Added {len(found)} images from folder")
+        
+        # Watch folder if requested
+        if watch:
+            self._watch_folder(d)
+        
+        self._set_status(f"Added {len(found)} images from folder" + (" • Watching for changes" if watch else ""))
 
     def _add_image(self, path):
         # Avoid duplicates
@@ -1292,7 +1450,7 @@ class _FolderDialog:
         self.win.configure(bg=PANEL)
         self.win.grab_set()
         self.win.resizable(False, False)
-        self.win.geometry("440x340")
+        self.win.geometry("440x380")
         
         # Header
         tk.Label(self.win, text="Import from folder", bg=PANEL, fg=TEXT,
@@ -1310,6 +1468,14 @@ class _FolderDialog:
                        bg=PANEL, fg=TEXT, selectcolor=ACCENT,
                        activebackground=PANEL, activeforeground=TEXT,
                        font=(FONT_BODY, 10), cursor="hand2").pack(padx=24, anchor="w")
+        
+        # Watch folder option
+        self._watch = tk.BooleanVar(value=True)
+        tk.Checkbutton(self.win, text="👁 Watch folder for changes (live updates)",
+                       variable=self._watch,
+                       bg=PANEL, fg=TEXT, selectcolor=ACCENT,
+                       activebackground=PANEL, activeforeground=TEXT,
+                       font=(FONT_BODY, 10), cursor="hand2").pack(padx=24, anchor="w", pady=(4,0))
         
         # File types
         tk.Label(self.win, text="File types:", bg=PANEL, fg=TEXT_SEC,
@@ -1351,18 +1517,72 @@ class _FolderDialog:
         if not exts:
             messagebox.showwarning("No extensions", "Select at least one file type.")
             return
-        self.result = (None, self._recurse.get(), exts)
+        self.result = (None, self._recurse.get(), exts, self._watch.get())
         self.win.destroy()
 
 
+class FolderWatchHandler(FileSystemEventHandler):
+    """Handler for folder watch events."""
+    def __init__(self, app):
+        self.app = app
+        super().__init__()
+    
+    def on_created(self, event):
+        if not event.is_directory:
+            self.app._on_folder_change(event.src_path, 'created')
+    
+    def on_modified(self, event):
+        if not event.is_directory:
+            self.app._on_folder_change(event.src_path, 'modified')
+    
+    def on_deleted(self, event):
+        if not event.is_directory:
+            self.app._on_folder_change(event.src_path, 'deleted')
+
+
 if __name__ == "__main__":
+    # Install dependencies if needed
     try:
         from PIL import Image
     except ImportError:
         import subprocess, sys
-        subprocess.check_call([sys.executable, "-m", "pip", "install", "Pillow", "--break-system-packages", "-q"])
+        print("Installing Pillow...")
+        subprocess.check_call([sys.executable, "-m", "pip", "install", "Pillow", "-q"])
         from PIL import Image
+    
+    try:
+        from tkinterdnd2 import TkinterDnD  # type: ignore[reportMissingImports]
+    except ImportError:
+        import subprocess, sys
+        print("Installing tkinterdnd2 for drag-and-drop support...")
+        subprocess.check_call([sys.executable, "-m", "pip", "install", "tkinterdnd2", "-q"])
+        from tkinterdnd2 import TkinterDnD  # type: ignore[reportMissingImports]
+    
+    try:
+        from watchdog.observers import Observer  # type: ignore[reportMissingImports]
+        from watchdog.events import FileSystemEventHandler  # type: ignore[reportMissingImports]
+    except ImportError:
+        import subprocess, sys
+        print("Installing watchdog for folder monitoring...")
+        subprocess.check_call([sys.executable, "-m", "pip", "install", "watchdog", "-q"])
+        from watchdog.observers import Observer  # type: ignore[reportMissingImports]
+        from watchdog.events import FileSystemEventHandler  # type: ignore[reportMissingImports]
 
-    root = tk.Tk()
-    app  = BatchResizerApp(root)
+    # Use TkinterDnD root for drag-and-drop support
+    try:
+        root = TkinterDnD.Tk()
+    except:
+        print("Drag-and-drop not available, using standard Tk")
+        root = tk.Tk()
+    
+    app = BatchResizerApp(root)
+    
+    # Cleanup on exit
+    def on_closing():
+        if app._folder_observer:
+            app._folder_observer.stop()
+            app._folder_observer.join()
+        root.destroy()
+    
+    root.protocol("WM_DELETE_WINDOW", on_closing)
     root.mainloop()
