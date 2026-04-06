@@ -1,0 +1,1019 @@
+import tkinter as tk
+from tkinter import ttk, filedialog, messagebox, colorchooser
+import tkinter.font as tkfont
+from PIL import Image, ImageTk, ImageFilter
+import os
+import shutil
+import threading
+import json
+from pathlib import Path
+import re
+
+
+# ── Colour palette ────────────────────────────────────────────────────────────
+BG       = "#0f0f11"
+PANEL    = "#17171c"
+CARD     = "#1e1e26"
+BORDER   = "#2a2a35"
+ACCENT   = "#7c6af7"
+ACCENT2  = "#e05cce"
+TEXT     = "#e8e8f0"
+SUBTEXT  = "#7a7a8c"
+SUCCESS  = "#4ade80"
+WARNING  = "#fb923c"
+DANGER   = "#f87171"
+INPUT_BG = "#12121a"
+
+
+def make_gradient_image(w, h, c1, c2, horizontal=False):
+    """Tiny helper – returns a PhotoImage with a 2-colour gradient."""
+    img = Image.new("RGB", (w, h))
+    r1,g1,b1 = int(c1[1:3],16),int(c1[3:5],16),int(c1[5:7],16)
+    r2,g2,b2 = int(c2[1:3],16),int(c2[3:5],16),int(c2[5:7],16)
+    pix = img.load()
+    steps = w if horizontal else h
+    for i in range(steps):
+        t = i/max(steps-1,1)
+        r,g,b = int(r1+(r2-r1)*t), int(g1+(g2-g1)*t), int(b1+(b2-b1)*t)
+        if horizontal:
+            for y in range(h): pix[i,y] = (r,g,b)
+        else:
+            for x in range(w): pix[x,i] = (r,g,b)
+    return ImageTk.PhotoImage(img)
+
+
+RESAMPLE_MAP = {
+    "Lanczos (Best)"   : Image.LANCZOS,
+    "Bicubic"          : Image.BICUBIC,
+    "Bilinear"         : Image.BILINEAR,
+    "Nearest (Pixel)"  : Image.NEAREST,
+    "Box"              : Image.BOX,
+    "Hamming"          : Image.HAMMING,
+}
+
+
+class TooltipMixin:
+    def add_tooltip(self, widget, text):
+        tip = None
+        def enter(e):
+            nonlocal tip
+            x = widget.winfo_rootx() + 20
+            y = widget.winfo_rooty() + widget.winfo_height() + 4
+            tip = tk.Toplevel(widget)
+            tip.wm_overrideredirect(True)
+            tip.wm_geometry(f"+{x}+{y}")
+            lbl = tk.Label(tip, text=text, bg="#2a2a3a", fg=TEXT,
+                           font=("Courier New", 9), relief="flat",
+                           padx=8, pady=4, wraplength=260)
+            lbl.pack()
+        def leave(e):
+            nonlocal tip
+            if tip: tip.destroy(); tip = None
+        widget.bind("<Enter>", enter)
+        widget.bind("<Leave>", leave)
+
+
+class ImageEntry:
+    """Holds per-image resize settings."""
+    def __init__(self, path):
+        self.path       = path
+        self.name       = os.path.basename(path)
+        self.use_custom = False   # False → use global settings
+        self.width_var  = None
+        self.height_var = None
+        self.lock_var   = None    # aspect lock
+
+
+class BatchResizerApp(TooltipMixin):
+    def __init__(self, root):
+        self.root = root
+        self.root.title("BatchResize Studio")
+        self.root.configure(bg=BG)
+        self.root.geometry("1380x860")
+        self.root.minsize(1100, 700)
+
+        self.images: list[ImageEntry] = []
+        self.selected_index = None
+        self.preview_tk = None
+        self._preview_after = None
+
+        self._build_styles()
+        self._build_ui()
+
+    # ── Styles ────────────────────────────────────────────────────────────────
+    def _build_styles(self):
+        s = ttk.Style()
+        s.theme_use("clam")
+        s.configure(".",              background=BG,    foreground=TEXT,
+                    font=("Courier New", 10))
+        s.configure("TFrame",         background=BG)
+        s.configure("Card.TFrame",    background=CARD)
+        s.configure("Panel.TFrame",   background=PANEL)
+        s.configure("TLabel",         background=BG,    foreground=TEXT)
+        s.configure("Sub.TLabel",     background=CARD,  foreground=SUBTEXT,
+                    font=("Courier New", 9))
+        s.configure("Head.TLabel",    background=BG,    foreground=TEXT,
+                    font=("Courier New", 13, "bold"))
+        s.configure("TButton",        background=CARD,  foreground=TEXT,
+                    borderwidth=0, relief="flat",
+                    font=("Courier New", 10))
+        s.map("TButton",
+              background=[("active", BORDER), ("pressed", ACCENT)])
+        s.configure("Accent.TButton", background=ACCENT, foreground="#fff",
+                    font=("Courier New", 10, "bold"))
+        s.map("Accent.TButton",
+              background=[("active", "#6b5ce0"), ("pressed", "#5a4dcf")])
+        s.configure("Danger.TButton", background=DANGER, foreground="#fff")
+        s.map("Danger.TButton",
+              background=[("active", "#ef4444")])
+        s.configure("TCheckbutton",   background=CARD,  foreground=TEXT,
+                    font=("Courier New", 10))
+        s.configure("TCombobox",      fieldbackground=INPUT_BG,
+                    background=CARD, foreground=TEXT,
+                    arrowcolor=ACCENT, borderwidth=0,
+                    font=("Courier New", 10))
+        s.map("TCombobox",
+              fieldbackground=[("readonly", INPUT_BG)])
+        s.configure("Treeview",       background=CARD,  foreground=TEXT,
+                    fieldbackground=CARD, borderwidth=0, rowheight=28,
+                    font=("Courier New", 10))
+        s.configure("Treeview.Heading", background=PANEL, foreground=SUBTEXT,
+                    font=("Courier New", 9, "bold"), relief="flat")
+        s.map("Treeview",
+              background=[("selected", ACCENT)],
+              foreground=[("selected", "#fff")])
+        s.configure("TProgressbar",   troughcolor=BORDER, background=ACCENT,
+                    borderwidth=0, thickness=6)
+        s.configure("TEntry",         fieldbackground=INPUT_BG,
+                    foreground=TEXT, borderwidth=0,
+                    insertcolor=ACCENT, font=("Courier New", 10))
+        s.configure("TSpinbox",       fieldbackground=INPUT_BG,
+                    foreground=TEXT, borderwidth=0,
+                    arrowcolor=ACCENT, font=("Courier New", 10))
+
+    # ── Master layout ─────────────────────────────────────────────────────────
+    def _build_ui(self):
+        # ── Title bar ──────────────────────────────────────────────────────
+        title_bar = tk.Frame(self.root, bg=PANEL, height=52)
+        title_bar.pack(fill="x", side="top")
+        title_bar.pack_propagate(False)
+
+        tk.Label(title_bar, text="◈  BatchResize Studio",
+                 bg=PANEL, fg=TEXT,
+                 font=("Courier New", 15, "bold")).pack(side="left", padx=20)
+        tk.Label(title_bar, text="v1.0 · GPU-free · non-destructive",
+                 bg=PANEL, fg=SUBTEXT,
+                 font=("Courier New", 9)).pack(side="left", padx=6)
+
+        # ── Main 3-pane layout ──────────────────────────────────────────────
+        body = tk.Frame(self.root, bg=BG)
+        body.pack(fill="both", expand=True)
+
+        # Left panel – file list
+        left = tk.Frame(body, bg=PANEL, width=340)
+        left.pack(side="left", fill="y")
+        left.pack_propagate(False)
+        self._build_left(left)
+
+        # Centre panel – settings
+        centre = tk.Frame(body, bg=BG)
+        centre.pack(side="left", fill="both", expand=True)
+        self._build_centre(centre)
+
+        # Right panel – preview
+        right = tk.Frame(body, bg=PANEL, width=380)
+        right.pack(side="right", fill="y")
+        right.pack_propagate(False)
+        self._build_right(right)
+
+        # ── Status bar ─────────────────────────────────────────────────────
+        self._status_var = tk.StringVar(value="Ready · Add images or a folder to get started")
+        self._prog_var = tk.DoubleVar(value=0)
+        sb = tk.Frame(self.root, bg=PANEL, height=36)
+        sb.pack(fill="x", side="bottom")
+        sb.pack_propagate(False)
+        tk.Label(sb, textvariable=self._status_var,
+                 bg=PANEL, fg=SUBTEXT,
+                 font=("Courier New", 9)).pack(side="left", padx=14, pady=8)
+        ttk.Progressbar(sb, variable=self._prog_var,
+                        maximum=100, length=200,
+                        style="TProgressbar").pack(side="right", padx=14, pady=14)
+
+    # ── Left panel ────────────────────────────────────────────────────────────
+    def _build_left(self, parent):
+        hdr = tk.Frame(parent, bg=PANEL)
+        hdr.pack(fill="x", padx=12, pady=(14,6))
+        tk.Label(hdr, text="FILE QUEUE", bg=PANEL, fg=SUBTEXT,
+                 font=("Courier New", 9, "bold")).pack(side="left")
+        self._count_var = tk.StringVar(value="0 files")
+        tk.Label(hdr, textvariable=self._count_var,
+                 bg=PANEL, fg=ACCENT,
+                 font=("Courier New", 9)).pack(side="right")
+
+        # Buttons row
+        btn_row = tk.Frame(parent, bg=PANEL)
+        btn_row.pack(fill="x", padx=10, pady=(0,8))
+        for txt, cmd, tip in [
+            ("＋ Files",  self.add_files,   "Open file picker"),
+            ("＋ Folder", self.add_folder,  "Add entire folder (with sub-dirs option)"),
+            ("✕ Clear",   self.clear_all,   "Remove all files from queue"),
+        ]:
+            b = tk.Button(btn_row, text=txt, command=cmd,
+                          bg=CARD, fg=TEXT, relief="flat",
+                          font=("Courier New", 9, "bold"),
+                          activebackground=BORDER, activeforeground=TEXT,
+                          padx=8, pady=5, cursor="hand2")
+            b.pack(side="left", padx=3)
+            self.add_tooltip(b, tip)
+
+        # Treeview
+        cols = ("name","w","h","custom")
+        self.tree = ttk.Treeview(parent, columns=cols, show="headings",
+                                  selectmode="extended")
+        self.tree.heading("name",   text="Filename")
+        self.tree.heading("w",      text="W")
+        self.tree.heading("h",      text="H")
+        self.tree.heading("custom", text="★")
+        self.tree.column("name",   width=160, minwidth=100)
+        self.tree.column("w",      width=50,  minwidth=40,  anchor="center")
+        self.tree.column("h",      width=50,  minwidth=40,  anchor="center")
+        self.tree.column("custom", width=28,  minwidth=28,  anchor="center")
+        vsb = ttk.Scrollbar(parent, orient="vertical",   command=self.tree.yview)
+        hsb = ttk.Scrollbar(parent, orient="horizontal", command=self.tree.xview)
+        self.tree.configure(yscrollcommand=vsb.set, xscrollcommand=hsb.set)
+        vsb.pack(side="right", fill="y",  padx=(0,4), pady=4)
+        hsb.pack(side="bottom",fill="x",  padx=4,     pady=(0,4))
+        self.tree.pack(fill="both", expand=True, padx=(10,0), pady=(0,4))
+        self.tree.bind("<<TreeviewSelect>>", self._on_select)
+        self.tree.bind("<Delete>",           self._remove_selected)
+
+        # Per-file remove button
+        rm = tk.Button(parent, text="Remove Selected",
+                       command=self._remove_selected,
+                       bg=CARD, fg=DANGER, relief="flat",
+                       font=("Courier New", 9), activebackground=BORDER,
+                       activeforeground=DANGER, padx=8, pady=4, cursor="hand2")
+        rm.pack(padx=10, pady=(0,10), fill="x")
+
+    # ── Centre panel ──────────────────────────────────────────────────────────
+    def _build_centre(self, parent):
+        canvas = tk.Canvas(parent, bg=BG, highlightthickness=0)
+        vsb    = ttk.Scrollbar(parent, orient="vertical", command=canvas.yview)
+        canvas.configure(yscrollcommand=vsb.set)
+        vsb.pack(side="right", fill="y")
+        canvas.pack(side="left", fill="both", expand=True)
+
+        inner = tk.Frame(canvas, bg=BG)
+        win   = canvas.create_window((0,0), window=inner, anchor="nw")
+
+        def _on_configure(e):
+            canvas.configure(scrollregion=canvas.bbox("all"))
+            canvas.itemconfig(win, width=canvas.winfo_width())
+        inner.bind("<Configure>", _on_configure)
+        canvas.bind("<Configure>", lambda e: canvas.itemconfig(win, width=e.width))
+
+        def _mousewheel(e):
+            canvas.yview_scroll(int(-1*(e.delta/120)), "units")
+        canvas.bind_all("<MouseWheel>", _mousewheel)
+
+        pad = {"padx":18,"pady":8}
+
+        # ── Global size ──────────────────────────────────────────────────
+        self._section(inner, "① GLOBAL SIZE", pad)
+        gsize = self._card(inner, pad)
+
+        # Mode selector
+        self._global_mode = tk.StringVar(value="pixels")
+        mrow = tk.Frame(gsize, bg=CARD)
+        mrow.pack(fill="x", pady=(0,10))
+        tk.Label(mrow, text="Mode:", bg=CARD, fg=SUBTEXT,
+                 font=("Courier New", 9)).pack(side="left")
+        for val, lbl in [("pixels","Pixels"),("percent","Percent"),("longest","Fit Longest"),("shortest","Fit Shortest")]:
+            rb = tk.Radiobutton(mrow, text=lbl, variable=self._global_mode,
+                                value=val, bg=CARD, fg=TEXT, selectcolor=ACCENT,
+                                activebackground=CARD, activeforeground=ACCENT,
+                                font=("Courier New", 9), cursor="hand2",
+                                command=self._on_mode_change)
+            rb.pack(side="left", padx=8)
+
+        wrow = tk.Frame(gsize, bg=CARD)
+        wrow.pack(fill="x", pady=4)
+        tk.Label(wrow, text="Width :", bg=CARD, fg=SUBTEXT,
+                 font=("Courier New", 9), width=9, anchor="e").pack(side="left")
+        self._g_width = tk.StringVar(value="1920")
+        self._g_width_entry = self._spinbox(wrow, self._g_width, 1, 99999)
+        self._g_width_entry.pack(side="left", padx=6)
+        tk.Label(wrow, text="px", bg=CARD, fg=SUBTEXT,
+                 font=("Courier New", 9)).pack(side="left")
+
+        hrow = tk.Frame(gsize, bg=CARD)
+        hrow.pack(fill="x", pady=4)
+        tk.Label(hrow, text="Height :", bg=CARD, fg=SUBTEXT,
+                 font=("Courier New", 9), width=9, anchor="e").pack(side="left")
+        self._g_height = tk.StringVar(value="1080")
+        self._g_height_entry = self._spinbox(hrow, self._g_height, 1, 99999)
+        self._g_height_entry.pack(side="left", padx=6)
+        tk.Label(hrow, text="px", bg=CARD, fg=SUBTEXT,
+                 font=("Courier New", 9)).pack(side="left")
+
+        self._g_lock = tk.BooleanVar(value=False)
+        lock_cb = tk.Checkbutton(gsize, text="🔒 Lock aspect ratio",
+                                  variable=self._g_lock,
+                                  bg=CARD, fg=TEXT, selectcolor=INPUT_BG,
+                                  activebackground=CARD, activeforeground=TEXT,
+                                  font=("Courier New", 9), cursor="hand2")
+        lock_cb.pack(anchor="w", pady=(4,0))
+        self.add_tooltip(lock_cb, "When enabled, changing width recalculates height proportionally")
+
+        # ── Resampling ───────────────────────────────────────────────────
+        self._section(inner, "② RESAMPLING & QUALITY", pad)
+        rsamp = self._card(inner, pad)
+
+        rrow = tk.Frame(rsamp, bg=CARD)
+        rrow.pack(fill="x", pady=4)
+        tk.Label(rrow, text="Filter:", bg=CARD, fg=SUBTEXT,
+                 font=("Courier New", 9), width=9, anchor="e").pack(side="left")
+        self._resample_var = tk.StringVar(value="Lanczos (Best)")
+        cb = ttk.Combobox(rrow, textvariable=self._resample_var,
+                          values=list(RESAMPLE_MAP.keys()),
+                          state="readonly", width=22)
+        cb.pack(side="left", padx=6)
+        self.add_tooltip(cb, "Lanczos = best quality anti-aliasing.\nNearest = no anti-aliasing (pixel art).")
+
+        self._sharpen_var = tk.BooleanVar(value=False)
+        sh = tk.Checkbutton(rsamp, text="Apply sharpen after resize",
+                             variable=self._sharpen_var,
+                             bg=CARD, fg=TEXT, selectcolor=INPUT_BG,
+                             activebackground=CARD, activeforeground=TEXT,
+                             font=("Courier New", 9), cursor="hand2")
+        sh.pack(anchor="w", pady=(6,0))
+
+        self._sharpen_amt = tk.DoubleVar(value=1.0)
+        srow = tk.Frame(rsamp, bg=CARD)
+        srow.pack(fill="x", pady=4)
+        tk.Label(srow, text="Sharpen:", bg=CARD, fg=SUBTEXT,
+                 font=("Courier New", 9), width=9, anchor="e").pack(side="left")
+        tk.Scale(srow, variable=self._sharpen_amt, from_=0.5, to=3.0,
+                 resolution=0.1, orient="horizontal", length=160,
+                 bg=CARD, fg=TEXT, troughcolor=BORDER,
+                 highlightthickness=0, sliderrelief="flat",
+                 activebackground=ACCENT, font=("Courier New", 8)).pack(side="left", padx=6)
+        tk.Label(srow, textvariable=self._sharpen_amt,
+                 bg=CARD, fg=ACCENT,
+                 font=("Courier New", 9)).pack(side="left")
+
+        # ── Output settings ───────────────────────────────────────────────
+        self._section(inner, "③ OUTPUT", pad)
+        out = self._card(inner, pad)
+
+        # Save mode
+        self._save_mode = tk.StringVar(value="copy_same")
+        save_modes = [
+            ("copy_same",   "Copy · same folder"),
+            ("copy_other",  "Copy · different folder"),
+            ("replace",     "Replace original"),
+        ]
+        for val, lbl in save_modes:
+            rb = tk.Radiobutton(out, text=lbl, variable=self._save_mode,
+                                value=val, bg=CARD, fg=TEXT, selectcolor=ACCENT,
+                                activebackground=CARD, activeforeground=ACCENT,
+                                font=("Courier New", 9), cursor="hand2",
+                                command=self._toggle_output_dir)
+            rb.pack(anchor="w", pady=2)
+
+        # Output folder
+        self._out_dir_var = tk.StringVar(value="")
+        self._out_dir_frame = tk.Frame(out, bg=CARD)
+        self._out_dir_frame.pack(fill="x", pady=(4,0))
+        tk.Label(self._out_dir_frame, text="Folder:", bg=CARD, fg=SUBTEXT,
+                 font=("Courier New", 9), width=8, anchor="e").pack(side="left")
+        tk.Entry(self._out_dir_frame, textvariable=self._out_dir_var,
+                 bg=INPUT_BG, fg=TEXT, insertbackground=ACCENT,
+                 relief="flat", font=("Courier New", 9),
+                 width=28).pack(side="left", padx=4)
+        tk.Button(self._out_dir_frame, text="Browse",
+                  command=self._browse_out_dir,
+                  bg=BORDER, fg=TEXT, relief="flat",
+                  font=("Courier New", 9), cursor="hand2",
+                  activebackground=ACCENT, activeforeground="#fff",
+                  padx=6, pady=2).pack(side="left")
+        self._toggle_output_dir()
+
+        # Naming
+        nrow = tk.Frame(out, bg=CARD)
+        nrow.pack(fill="x", pady=(10,4))
+        tk.Label(nrow, text="Naming:", bg=CARD, fg=SUBTEXT,
+                 font=("Courier New", 9), width=8, anchor="e").pack(side="left")
+        self._naming_mode = tk.StringVar(value="keep")
+        for val, lbl in [("keep","Keep name"),("prefix","Add prefix"),("suffix","Add suffix"),("custom","Template")]:
+            rb = tk.Radiobutton(nrow, text=lbl, variable=self._naming_mode,
+                                value=val, bg=CARD, fg=TEXT, selectcolor=ACCENT,
+                                activebackground=CARD, activeforeground=ACCENT,
+                                font=("Courier New", 9), cursor="hand2",
+                                command=self._toggle_naming)
+            rb.pack(side="left", padx=5)
+
+        self._naming_val = tk.StringVar(value="_resized")
+        self._naming_entry_frame = tk.Frame(out, bg=CARD)
+        self._naming_entry_frame.pack(fill="x", pady=2)
+        self._naming_hint = tk.Label(self._naming_entry_frame,
+                                     text="Value:", bg=CARD, fg=SUBTEXT,
+                                     font=("Courier New", 9), width=8, anchor="e")
+        self._naming_hint.pack(side="left")
+        self._naming_entry = tk.Entry(self._naming_entry_frame,
+                                       textvariable=self._naming_val,
+                                       bg=INPUT_BG, fg=TEXT,
+                                       insertbackground=ACCENT,
+                                       relief="flat", font=("Courier New", 9), width=28)
+        self._naming_entry.pack(side="left", padx=4)
+        tk.Label(self._naming_entry_frame,
+                 text="  {name} {w} {h} {n} available", bg=CARD, fg=SUBTEXT,
+                 font=("Courier New", 8)).pack(side="left")
+        self._toggle_naming()
+
+        # Format conversion
+        frow = tk.Frame(out, bg=CARD)
+        frow.pack(fill="x", pady=(10,4))
+        tk.Label(frow, text="Format:", bg=CARD, fg=SUBTEXT,
+                 font=("Courier New", 9), width=8, anchor="e").pack(side="left")
+        self._format_var = tk.StringVar(value="keep")
+        fmt_cb = ttk.Combobox(frow, textvariable=self._format_var,
+                               values=["keep","JPEG","PNG","WEBP","BMP","TIFF"],
+                               state="readonly", width=10)
+        fmt_cb.pack(side="left", padx=6)
+        self.add_tooltip(fmt_cb, "Convert all output images to this format")
+
+        qrow = tk.Frame(out, bg=CARD)
+        qrow.pack(fill="x", pady=4)
+        tk.Label(qrow, text="Quality:", bg=CARD, fg=SUBTEXT,
+                 font=("Courier New", 9), width=8, anchor="e").pack(side="left")
+        self._quality_var = tk.IntVar(value=95)
+        tk.Scale(qrow, variable=self._quality_var, from_=1, to=100,
+                 orient="horizontal", length=160,
+                 bg=CARD, fg=TEXT, troughcolor=BORDER,
+                 highlightthickness=0, sliderrelief="flat",
+                 activebackground=ACCENT, font=("Courier New", 8)).pack(side="left", padx=6)
+        tk.Label(qrow, textvariable=self._quality_var,
+                 bg=CARD, fg=ACCENT,
+                 font=("Courier New", 9)).pack(side="left")
+
+        # ── Per-image overrides ───────────────────────────────────────────
+        self._section(inner, "④ PER-IMAGE OVERRIDE  (select file first)", pad)
+        self._per_card = self._card(inner, pad)
+        self._build_per_image_panel(self._per_card)
+
+        # ── Actions ───────────────────────────────────────────────────────
+        self._section(inner, "⑤ ACTIONS", pad)
+        act = self._card(inner, pad)
+        arow = tk.Frame(act, bg=CARD)
+        arow.pack(fill="x")
+
+        run_btn = tk.Button(arow, text="▶  START BATCH",
+                            command=self._start_batch,
+                            bg=ACCENT, fg="#fff", relief="flat",
+                            font=("Courier New", 11, "bold"),
+                            activebackground="#6b5ce0", activeforeground="#fff",
+                            padx=18, pady=9, cursor="hand2")
+        run_btn.pack(side="left", padx=(0,10))
+
+        prev_btn = tk.Button(arow, text="⟳ Preview Selected",
+                              command=self._preview_selected,
+                              bg=CARD, fg=TEXT, relief="flat",
+                              font=("Courier New", 10),
+                              activebackground=BORDER, activeforeground=TEXT,
+                              padx=12, pady=9, cursor="hand2")
+        prev_btn.pack(side="left", padx=4)
+
+        self._log_var = tk.StringVar(value="")
+        tk.Label(inner, textvariable=self._log_var,
+                 bg=BG, fg=SUCCESS,
+                 font=("Courier New", 9), wraplength=520,
+                 justify="left").pack(padx=18, pady=(4,14), anchor="w")
+
+    def _build_per_image_panel(self, parent):
+        self._pi_use_custom = tk.BooleanVar(value=False)
+        en = tk.Checkbutton(parent, text="Override global settings for selected image",
+                             variable=self._pi_use_custom,
+                             bg=CARD, fg=TEXT, selectcolor=INPUT_BG,
+                             activebackground=CARD, activeforeground=TEXT,
+                             font=("Courier New", 9), cursor="hand2",
+                             command=self._toggle_per_image)
+        en.pack(anchor="w", pady=(0,6))
+
+        self._pi_frame = tk.Frame(parent, bg=CARD)
+        self._pi_frame.pack(fill="x")
+
+        wrow = tk.Frame(self._pi_frame, bg=CARD)
+        wrow.pack(fill="x", pady=3)
+        tk.Label(wrow, text="Width :", bg=CARD, fg=SUBTEXT,
+                 font=("Courier New", 9), width=9, anchor="e").pack(side="left")
+        self._pi_width = tk.StringVar(value="")
+        self._pi_width_entry = self._spinbox(wrow, self._pi_width, 1, 99999)
+        self._pi_width_entry.pack(side="left", padx=6)
+
+        hrow = tk.Frame(self._pi_frame, bg=CARD)
+        hrow.pack(fill="x", pady=3)
+        tk.Label(hrow, text="Height :", bg=CARD, fg=SUBTEXT,
+                 font=("Courier New", 9), width=9, anchor="e").pack(side="left")
+        self._pi_height = tk.StringVar(value="")
+        self._pi_height_entry = self._spinbox(hrow, self._pi_height, 1, 99999)
+        self._pi_height_entry.pack(side="left", padx=6)
+
+        self._pi_lock = tk.BooleanVar(value=False)
+        tk.Checkbutton(self._pi_frame, text="🔒 Lock aspect ratio",
+                       variable=self._pi_lock,
+                       bg=CARD, fg=TEXT, selectcolor=INPUT_BG,
+                       activebackground=CARD, activeforeground=TEXT,
+                       font=("Courier New", 9), cursor="hand2").pack(anchor="w", pady=(4,0))
+
+        self._toggle_per_image()
+
+    # ── Right preview panel ────────────────────────────────────────────────────
+    def _build_right(self, parent):
+        tk.Label(parent, text="PREVIEW", bg=PANEL, fg=SUBTEXT,
+                 font=("Courier New", 9, "bold")).pack(padx=12, pady=(14,6), anchor="w")
+
+        self._preview_canvas = tk.Canvas(parent, bg=INPUT_BG,
+                                          highlightthickness=1,
+                                          highlightbackground=BORDER)
+        self._preview_canvas.pack(fill="both", expand=True, padx=10, pady=(0,6))
+
+        self._preview_info = tk.Label(parent, text="No image selected",
+                                       bg=PANEL, fg=SUBTEXT,
+                                       font=("Courier New", 8),
+                                       wraplength=340, justify="center")
+        self._preview_info.pack(pady=(0,6))
+
+        # Zoom
+        zrow = tk.Frame(parent, bg=PANEL)
+        zrow.pack(fill="x", padx=10, pady=(0,8))
+        tk.Label(zrow, text="Zoom:", bg=PANEL, fg=SUBTEXT,
+                 font=("Courier New", 9)).pack(side="left")
+        self._zoom_var = tk.IntVar(value=100)
+        tk.Scale(zrow, variable=self._zoom_var, from_=10, to=400,
+                 orient="horizontal", length=180,
+                 bg=PANEL, fg=TEXT, troughcolor=BORDER,
+                 highlightthickness=0, sliderrelief="flat",
+                 activebackground=ACCENT,
+                 font=("Courier New", 8),
+                 command=lambda *_: self._refresh_preview()).pack(side="left", padx=4)
+        tk.Label(zrow, textvariable=self._zoom_var,
+                 bg=PANEL, fg=ACCENT,
+                 font=("Courier New", 9)).pack(side="left")
+        tk.Label(zrow, text="%", bg=PANEL, fg=SUBTEXT,
+                 font=("Courier New", 9)).pack(side="left")
+
+        # Original info
+        self._orig_info = tk.Label(parent, text="",
+                                    bg=PANEL, fg=SUBTEXT,
+                                    font=("Courier New", 8), justify="center")
+        self._orig_info.pack(pady=(0,10))
+
+    # ── Helpers ───────────────────────────────────────────────────────────────
+    def _section(self, parent, title, pad):
+        tk.Label(parent, text=title, bg=BG, fg=SUBTEXT,
+                 font=("Courier New", 9, "bold")).pack(
+                     padx=pad["padx"], pady=(14,2), anchor="w")
+
+    def _card(self, parent, pad):
+        f = tk.Frame(parent, bg=CARD, bd=0, relief="flat",
+                     highlightthickness=1, highlightbackground=BORDER)
+        f.pack(fill="x", padx=pad["padx"], pady=pad["pady"])
+        inner = tk.Frame(f, bg=CARD)
+        inner.pack(fill="x", padx=14, pady=12)
+        return inner
+
+    def _spinbox(self, parent, var, lo, hi):
+        sb = tk.Spinbox(parent, textvariable=var, from_=lo, to=hi,
+                        width=8, bg=INPUT_BG, fg=TEXT,
+                        relief="flat", insertbackground=ACCENT,
+                        buttonbackground=BORDER,
+                        font=("Courier New", 10))
+        return sb
+
+    # ── Event handlers ────────────────────────────────────────────────────────
+    def _on_mode_change(self):
+        mode = self._global_mode.get()
+        # Toggle width/height labels
+        if mode in ("longest","shortest"):
+            self._g_height_entry.config(state="disabled")
+        else:
+            self._g_height_entry.config(state="normal")
+
+    def _toggle_output_dir(self):
+        mode = self._save_mode.get()
+        state = "normal" if mode == "copy_other" else "disabled"
+        for w in self._out_dir_frame.winfo_children():
+            try: w.config(state=state)
+            except: pass
+
+    def _toggle_naming(self):
+        mode = self._naming_mode.get()
+        state = "normal" if mode != "keep" else "disabled"
+        self._naming_entry.config(state=state)
+        hints = {"prefix":"Prefix:", "suffix":"Suffix:",
+                 "custom":"Template:", "keep":"Value:"}
+        self._naming_hint.config(text=hints.get(mode,"Value:"))
+
+    def _toggle_per_image(self):
+        enabled = self._pi_use_custom.get()
+        state = "normal" if enabled else "disabled"
+        for w in self._pi_frame.winfo_children():
+            try: w.config(state=state)
+            except: pass
+            for ww in w.winfo_children():
+                try: ww.config(state=state)
+                except: pass
+        # Sync per-image values if we just enabled it and a file is selected
+        if enabled and self.selected_index is not None:
+            entry = self.images[self.selected_index]
+            if not self._pi_width.get():
+                try:
+                    with Image.open(entry.path) as im:
+                        self._pi_width.set(str(im.width))
+                        self._pi_height.set(str(im.height))
+                except: pass
+
+    def _on_select(self, event=None):
+        sel = self.tree.selection()
+        if not sel:
+            self.selected_index = None
+            return
+        iid = sel[-1]
+        idx = int(iid)
+        self.selected_index = idx
+        entry = self.images[idx]
+
+        # Load per-image settings into UI
+        if entry.use_custom:
+            self._pi_use_custom.set(True)
+            self._pi_width.set(str(entry.width_var) if entry.width_var else "")
+            self._pi_height.set(str(entry.height_var) if entry.height_var else "")
+            self._pi_lock.set(entry.lock_var or False)
+        else:
+            self._pi_use_custom.set(False)
+            try:
+                with Image.open(entry.path) as im:
+                    self._pi_width.set(str(im.width))
+                    self._pi_height.set(str(im.height))
+            except: pass
+        self._toggle_per_image()
+        self._refresh_preview()
+        # Show original info
+        try:
+            with Image.open(entry.path) as im:
+                sz = os.path.getsize(entry.path)
+                self._orig_info.config(
+                    text=f"Original: {im.width}×{im.height}  {im.mode}  {sz//1024} KB")
+        except: pass
+
+    def _browse_out_dir(self):
+        d = filedialog.askdirectory(title="Select output folder")
+        if d: self._out_dir_var.set(d)
+
+    # ── File management ───────────────────────────────────────────────────────
+    def add_files(self):
+        paths = filedialog.askopenfilenames(
+            title="Select images",
+            filetypes=[("Images", "*.jpg *.jpeg *.png *.webp *.bmp *.tiff *.gif *.tga"),
+                       ("All files","*.*")])
+        for p in paths:
+            self._add_image(p)
+        self._refresh_tree()
+
+    def add_folder(self):
+        d = filedialog.askdirectory(title="Select folder")
+        if not d: return
+        dlg = _FolderDialog(self.root, d)
+        self.root.wait_window(dlg.win)
+        if dlg.result is None: return
+        paths, recurse, exts = dlg.result
+        exts = [e.lower() for e in exts]
+        found = []
+        if recurse:
+            for root, dirs, files in os.walk(d):
+                for f in files:
+                    if any(f.lower().endswith(e) for e in exts):
+                        found.append(os.path.join(root, f))
+        else:
+            for f in os.listdir(d):
+                fp = os.path.join(d, f)
+                if os.path.isfile(fp) and any(f.lower().endswith(e) for e in exts):
+                    found.append(fp)
+        for p in found:
+            self._add_image(p)
+        self._refresh_tree()
+        self._set_status(f"Added {len(found)} images from folder")
+
+    def _add_image(self, path):
+        # Avoid duplicates
+        if any(e.path == path for e in self.images):
+            return
+        self.images.append(ImageEntry(path))
+
+    def clear_all(self):
+        if not self.images: return
+        if messagebox.askyesno("Clear all", "Remove all files from the queue?"):
+            self.images.clear()
+            self._refresh_tree()
+            self._clear_preview()
+
+    def _remove_selected(self, event=None):
+        sel = self.tree.selection()
+        for iid in sorted(sel, reverse=True):
+            idx = int(iid)
+            self.images.pop(idx)
+        self._refresh_tree()
+        self.selected_index = None
+        self._clear_preview()
+
+    def _refresh_tree(self):
+        self.tree.delete(*self.tree.get_children())
+        for i, entry in enumerate(self.images):
+            try:
+                with Image.open(entry.path) as im:
+                    w,h = im.size
+            except:
+                w,h = "?","?"
+            star = "★" if entry.use_custom else ""
+            self.tree.insert("", "end", iid=str(i),
+                             values=(entry.name, w, h, star))
+        self._count_var.set(f"{len(self.images)} file{'s' if len(self.images)!=1 else ''}")
+
+    # ── Preview ───────────────────────────────────────────────────────────────
+    def _clear_preview(self):
+        self._preview_canvas.delete("all")
+        self._preview_info.config(text="No image selected")
+        self._orig_info.config(text="")
+        self.preview_tk = None
+
+    def _preview_selected(self):
+        if self.selected_index is None:
+            messagebox.showinfo("Preview", "Select an image from the queue first.")
+            return
+        self._refresh_preview()
+
+    def _refresh_preview(self):
+        if self.selected_index is None or self.selected_index >= len(self.images):
+            return
+        entry = self.images[self.selected_index]
+        try:
+            img = Image.open(entry.path)
+        except:
+            return
+        # Compute target size
+        tw, th = self._compute_target(img, entry)
+        # Resample
+        filt  = RESAMPLE_MAP[self._resample_var.get()]
+        resized = img.resize((tw, th), filt)
+        if self._sharpen_var.get():
+            from PIL import ImageFilter, ImageEnhance
+            resized = ImageEnhance.Sharpness(resized).enhance(self._sharpen_amt.get())
+
+        # Apply zoom
+        zoom   = self._zoom_var.get() / 100
+        cw     = max(self._preview_canvas.winfo_width(), 100)
+        ch     = max(self._preview_canvas.winfo_height(), 100)
+        disp_w = min(int(tw*zoom), cw*4)
+        disp_h = min(int(th*zoom), ch*4)
+        # Fit to canvas preserving aspect
+        scale  = min(cw/max(disp_w,1), ch/max(disp_h,1))
+        final_w = max(int(disp_w*scale),1)
+        final_h = max(int(disp_h*scale),1)
+        display = resized.resize((final_w, final_h), Image.NEAREST)
+        self.preview_tk = ImageTk.PhotoImage(display)
+        self._preview_canvas.delete("all")
+        self._preview_canvas.create_image(cw//2, ch//2,
+                                           anchor="center",
+                                           image=self.preview_tk)
+        self._preview_info.config(
+            text=f"Preview: {tw}×{th}  (zoom {self._zoom_var.get()}%)")
+
+    def _compute_target(self, img, entry=None):
+        use_custom = entry and entry.use_custom
+        if use_custom:
+            try:
+                tw = int(entry.width_var)
+                th = int(entry.height_var)
+                return max(1,tw), max(1,th)
+            except: pass
+
+        mode = self._global_mode.get()
+        try: gw = int(self._g_width.get())
+        except: gw = img.width
+        try: gh = int(self._g_height.get())
+        except: gh = img.height
+
+        if mode == "pixels":
+            return max(1,gw), max(1,gh)
+        elif mode == "percent":
+            return max(1,int(img.width*gw/100)), max(1,int(img.height*gh/100))
+        elif mode == "longest":
+            longest = max(img.width, img.height)
+            scale = gw / longest
+            return max(1,int(img.width*scale)), max(1,int(img.height*scale))
+        elif mode == "shortest":
+            shortest = min(img.width, img.height)
+            scale = gw / shortest
+            return max(1,int(img.width*scale)), max(1,int(img.height*scale))
+        return img.width, img.height
+
+    # ── Batch processing ──────────────────────────────────────────────────────
+    def _start_batch(self):
+        if not self.images:
+            messagebox.showwarning("No images", "Add some images to the queue first.")
+            return
+        save_mode = self._save_mode.get()
+        out_dir   = self._out_dir_var.get()
+        if save_mode == "copy_other" and not out_dir:
+            messagebox.showerror("Output folder", "Please select an output folder.")
+            return
+        if save_mode == "copy_other" and not os.path.isdir(out_dir):
+            try: os.makedirs(out_dir, exist_ok=True)
+            except Exception as e:
+                messagebox.showerror("Error", f"Cannot create output folder:\n{e}")
+                return
+        # Save per-image custom settings before batch
+        self._commit_per_image()
+        threading.Thread(target=self._batch_worker,
+                         args=(save_mode, out_dir), daemon=True).start()
+
+    def _commit_per_image(self):
+        if self.selected_index is None: return
+        entry = self.images[self.selected_index]
+        entry.use_custom = self._pi_use_custom.get()
+        if entry.use_custom:
+            entry.width_var  = self._pi_width.get()
+            entry.height_var = self._pi_height.get()
+            entry.lock_var   = self._pi_lock.get()
+
+    def _batch_worker(self, save_mode, out_dir):
+        total   = len(self.images)
+        done    = 0
+        errors  = []
+        filt    = RESAMPLE_MAP[self._resample_var.get()]
+        sharpen = self._sharpen_var.get()
+        sh_amt  = self._sharpen_amt.get()
+        fmt     = self._format_var.get()
+        qual    = self._quality_var.get()
+        naming  = self._naming_mode.get()
+        nval    = self._naming_val.get()
+
+        for i, entry in enumerate(self.images):
+            pct = (i / total) * 100
+            self._set_status(f"Processing {i+1}/{total}: {entry.name}")
+            self._prog_var.set(pct)
+
+            try:
+                img = Image.open(entry.path)
+                tw, th = self._compute_target(img, entry)
+                resized = img.resize((tw, th), filt)
+                if sharpen:
+                    from PIL import ImageEnhance
+                    resized = ImageEnhance.Sharpness(resized).enhance(sh_amt)
+
+                # Determine output format
+                src_ext  = Path(entry.path).suffix
+                out_ext  = {"JPEG":".jpg","PNG":".png","WEBP":".webp",
+                             "BMP":".bmp","TIFF":".tif"}.get(fmt, src_ext)
+                out_fmt_name = fmt if fmt != "keep" else None
+
+                # Name
+                stem = Path(entry.path).stem
+                n    = str(i+1).zfill(4)
+                if naming == "keep":
+                    out_name = stem + out_ext
+                elif naming == "prefix":
+                    out_name = nval + stem + out_ext
+                elif naming == "suffix":
+                    out_name = stem + nval + out_ext
+                elif naming == "custom":
+                    tmpl = nval
+                    tmpl = tmpl.replace("{name}", stem)
+                    tmpl = tmpl.replace("{w}", str(tw))
+                    tmpl = tmpl.replace("{h}", str(th))
+                    tmpl = tmpl.replace("{n}", n)
+                    out_name = tmpl + out_ext
+
+                # Output path
+                if save_mode == "replace":
+                    out_path = entry.path
+                elif save_mode == "copy_same":
+                    out_path = os.path.join(os.path.dirname(entry.path), out_name)
+                else:
+                    out_path = os.path.join(out_dir, out_name)
+
+                # Save
+                save_kwargs = {}
+                if out_fmt_name in ("JPEG","keep") or out_ext.lower() in (".jpg",".jpeg"):
+                    save_kwargs["quality"] = qual
+                    # Convert RGBA → RGB for JPEG
+                    if resized.mode in ("RGBA","P"):
+                        resized = resized.convert("RGB")
+
+                if out_fmt_name and out_fmt_name != "keep":
+                    resized.save(out_path, format=out_fmt_name, **save_kwargs)
+                else:
+                    resized.save(out_path, **save_kwargs)
+
+                done += 1
+            except Exception as e:
+                errors.append(f"{entry.name}: {e}")
+
+        self._prog_var.set(100)
+        msg = f"✓ Done! {done}/{total} images processed."
+        if errors:
+            msg += f"  {len(errors)} error(s)."
+        self._set_status(msg)
+        self._log_var.set(msg + ("\n" + "\n".join(errors[:5]) if errors else ""))
+        if errors:
+            self.root.after(100, lambda: messagebox.showwarning(
+                "Batch complete with errors",
+                "\n".join(errors[:10]) + ("\n…" if len(errors)>10 else "")))
+
+    # ── Utility ───────────────────────────────────────────────────────────────
+    def _set_status(self, msg):
+        self.root.after(0, lambda: self._status_var.set(msg))
+
+
+class _FolderDialog:
+    """Modal dialog for folder import options."""
+    def __init__(self, parent, folder):
+        self.result = None
+        self.win    = tk.Toplevel(parent)
+        self.win.title("Add Folder")
+        self.win.configure(bg=PANEL)
+        self.win.grab_set()
+        self.win.resizable(False, False)
+        self.win.geometry("420x320")
+
+        tk.Label(self.win, text="Import from folder",
+                 bg=PANEL, fg=TEXT,
+                 font=("Courier New", 12, "bold")).pack(pady=(18,4), padx=20, anchor="w")
+        tk.Label(self.win, text=folder,
+                 bg=PANEL, fg=SUBTEXT,
+                 font=("Courier New", 8),
+                 wraplength=380).pack(padx=20, anchor="w")
+
+        sep = tk.Frame(self.win, bg=BORDER, height=1)
+        sep.pack(fill="x", padx=20, pady=12)
+
+        self._recurse = tk.BooleanVar(value=True)
+        tk.Checkbutton(self.win, text="Include subdirectories",
+                       variable=self._recurse,
+                       bg=PANEL, fg=TEXT, selectcolor=INPUT_BG,
+                       activebackground=PANEL, activeforeground=TEXT,
+                       font=("Courier New", 10), cursor="hand2").pack(padx=20, anchor="w")
+
+        tk.Label(self.win, text="File types:", bg=PANEL, fg=SUBTEXT,
+                 font=("Courier New", 9)).pack(padx=20, pady=(10,4), anchor="w")
+
+        self._ext_vars = {}
+        ext_row = tk.Frame(self.win, bg=PANEL)
+        ext_row.pack(padx=20, anchor="w")
+        for ext in [".jpg",".jpeg",".png",".webp",".bmp",".tiff",".gif",".tga"]:
+            v = tk.BooleanVar(value=True)
+            self._ext_vars[ext] = v
+            tk.Checkbutton(ext_row, text=ext, variable=v,
+                           bg=PANEL, fg=TEXT, selectcolor=INPUT_BG,
+                           activebackground=PANEL, activeforeground=TEXT,
+                           font=("Courier New", 9), cursor="hand2").pack(side="left", padx=2)
+
+        sep2 = tk.Frame(self.win, bg=BORDER, height=1)
+        sep2.pack(fill="x", padx=20, pady=12)
+
+        brow = tk.Frame(self.win, bg=PANEL)
+        brow.pack(fill="x", padx=20)
+        tk.Button(brow, text="Add Images",
+                  command=self._ok,
+                  bg=ACCENT, fg="#fff", relief="flat",
+                  font=("Courier New", 10, "bold"),
+                  activebackground="#6b5ce0", activeforeground="#fff",
+                  padx=14, pady=6, cursor="hand2").pack(side="right")
+        tk.Button(brow, text="Cancel",
+                  command=self.win.destroy,
+                  bg=CARD, fg=TEXT, relief="flat",
+                  font=("Courier New", 10),
+                  activebackground=BORDER, activeforeground=TEXT,
+                  padx=12, pady=6, cursor="hand2").pack(side="right", padx=8)
+
+    def _ok(self):
+        exts = [e for e,v in self._ext_vars.items() if v.get()]
+        if not exts:
+            messagebox.showwarning("No extensions", "Select at least one file type.")
+            return
+        self.result = (None, self._recurse.get(), exts)
+        self.win.destroy()
+
+
+if __name__ == "__main__":
+    try:
+        from PIL import Image
+    except ImportError:
+        import subprocess, sys
+        subprocess.check_call([sys.executable, "-m", "pip", "install", "Pillow", "--break-system-packages", "-q"])
+        from PIL import Image
+
+    root = tk.Tk()
+    app  = BatchResizerApp(root)
+    root.mainloop()
